@@ -1,0 +1,152 @@
+# Uniaxial COMPRESSION of a 3D chiral lattice to 50 % strain, with free rotation of the
+# top platen, so the compression -> twist coupling can be measured.
+# Beam network: LAMMPS BPM package, bond_style bpm/rotational, lj units (lengths in mm, E = 1)
+# Files from build_chiral_cg.py: chiral_lattice.data, chiral_lattice.bonds
+#
+#   mpirun -np 14 lmp -in in.chiral_compression
+#   lmp -in in.chiral_compression -var strain 0.3 -var erate 5e-5     (override settings)
+
+variable        erate  index 1.0e-4       # nominal compressive strain rate
+variable        strain index 0.50         # final engineering (compressive) strain
+variable        dt0    index auto         # timestep; auto = stable value written by the builder
+variable        kn     index auto         # contact stiffness; auto = scaled with the strut diameter
+variable        mu     index 0.3          # strut-strut friction coefficient (0 = frictionless)
+variable        visc   index 0.0          # optional background damping (fix viscous), 0 = off
+variable        free_rot index 1          # 1 = top platen free to rotate about z, 0 = clamped
+variable        band   index 0.2          # mid-height band (fraction of height) for lateral strain
+variable        dstrn  index 0.01         # strain between dump frames (1 % -> 51 frames)
+variable        ostrn  index 0.001        # strain between output rows
+
+units           lj
+dimension       3
+boundary        s s s
+atom_style      bpm/sphere
+newton          on off
+comm_modify     vel yes cutoff 4.0
+special_bonds   lj 0.0 1.0 1.0 coul 1.0 1.0 1.0
+read_data       chiral_lattice.data
+
+# ---- interactions -------------------------------------------------------------
+# beams: stretch, shear, twist, bend; break when the combined load ratio reaches 1
+bond_style      bpm/rotational normalize yes
+include         chiral_lattice.bonds          # bond coefficients, v_dfib, v_kn0, v_dtauto, v_vbead
+
+if "${kn} == auto" then "variable knc equal ${kn0}" else "variable knc equal ${kn}"
+if "${dt0} == auto" then "variable dtc equal ${dtauto}" else "variable dtc equal ${dt0}"
+
+# frictional contact between struts (Hooke normal + Coulomb friction);
+# contact distance = strut diameter. Welded node regions are one molecule -> no self-contact
+pair_style      granular
+pair_coeff      * * hooke ${knc} 0.5 tangential linear_history $(0.5*v_knc) 1.0 ${mu}
+
+neighbor        ${dfib} bin
+neigh_modify    every 1 delay 0 check yes exclude molecule/intra all
+timestep        ${dtc}
+
+# ---- grips: bottom face (type 2) clamped, top face (type 3) = rigid platen ----------
+group           gripB type 2
+group           gripT type 3
+group           grips union gripB gripT
+group           mobile subtract all grips
+
+variable        zB    equal bound(gripB,zmax)
+variable        zT    equal bound(gripT,zmin)
+variable        Lg    equal ${zT}-${zB}
+variable        H     equal bound(all,zmax)-bound(all,zmin)
+variable        W     equal bound(all,xmax)-bound(all,xmin)
+variable        D     equal bound(all,ymax)-bound(all,ymin)
+variable        A0    equal $(v_W)*$(v_D)
+variable        xc    equal $(xcm(all,x))
+variable        yc    equal $(xcm(all,y))
+
+# ---- lateral strain: radius of gyration (about z) of a mid-height band -----------
+# rotation-invariant, so the twist does not pollute it
+variable        zM1   equal $(bound(all,zmin)+(0.5-0.5*v_band)*v_H)
+variable        zM2   equal $(bound(all,zmin)+(0.5+0.5*v_band)*v_H)
+region          rM block INF INF INF INF ${zM1} ${zM2}
+group           midband region rM
+compute         rg midband gyration
+variable        rxy   equal sqrt(c_rg[1]+c_rg[2])
+thermo_style    custom step v_rxy
+run             0 post no
+variable        rxy0  equal $(v_rxy)
+
+# ---- twist: reference bead on the top platen, farthest from the axis -------------
+variable        rr    atom sqrt((x-${xc})^2+(y-${yc})^2)*(type==3)
+compute         rmax  gripT reduce max v_rr
+thermo_style    custom step c_rmax
+run             0 post no
+variable        rcut  equal $(c_rmax-1.0e-3)
+variable        idr   atom id*(v_rr>${rcut})
+compute         idref gripT reduce max v_idr
+thermo_style    custom step c_idref
+run             0 post no
+variable        iref  equal $(c_idref)
+variable        th0   equal atan2(y[${iref}]-${yc},x[${iref}]-${xc})
+variable        theta0 equal ${th0}
+
+# ---- run length and output intervals from strain ---------------------------------
+variable        nsteps equal round(${strain}/(${erate}*${dtc}))
+variable        ndump  equal 100*round(${dstrn}/(${erate}*${dtc})/100)
+variable        nraw   equal round(${ostrn}/(${erate}*${dtc}))
+if "${nraw} < 100" then "variable nout equal 100" else "variable nout equal 10*round(${nraw}/10)"
+print           "gauge length ${Lg}, nominal area ${A0}, mid-band Rxy ${rxy0}, reference bead ${iref}"
+print           "timestep ${dtc}, contact stiffness ${knc}, steps ${nsteps}, dump every ${ndump}"
+
+# ---- loading: top platen moves down; free to rotate about z (no tilt, no slip) ------
+variable        vpush equal ${erate}*${Lg}
+fix             mvB gripB move linear 0.0 0.0 0.0
+velocity        gripT set 0.0 0.0 -${vpush}
+if "${free_rot} == 1" then &
+  "fix plate gripT rigid single force * off off off torque * off off on" &
+else &
+  "fix plate gripT move linear 0.0 0.0 -${vpush}"
+fix             int mobile nve/bpm/sphere
+
+# ---- platen surfaces: frictional walls at the bottom (fixed) and top (moves with the platen)
+# so broken struts cannot pass through the platens
+variable        zwB   equal $(bound(gripB,zmin)-0.5*v_dfib)
+variable        zwT0  equal $(bound(gripT,zmax)+0.5*v_dfib)
+variable        zgT0  equal $(xcm(gripT,z))
+variable        dzT   equal xcm(gripT,z)-v_zgT0
+region          wB plane 0 0 ${zwB} 0 0 1
+region          wT plane 0 0 ${zwT0} 0 0 -1 move NULL NULL v_dzT
+fix             platB mobile wall/gran/region granular hooke ${knc} 0.5 tangential linear_history $(0.5*v_knc) 1.0 ${mu} region wB
+fix             platT mobile wall/gran/region granular hooke ${knc} 0.5 tangential linear_history $(0.5*v_knc) 1.0 ${mu} region wT
+velocity        mobile ramp vz 0.0 -${vpush} z ${zB} ${zT} sum yes
+if "${visc} > 0" then "fix damp mobile viscous ${visc}"
+
+variable        d0     equal xcm(gripT,z)-xcm(gripB,z)
+variable        d0f    equal ${d0}
+variable        strainc equal (v_d0f-(xcm(gripT,z)-xcm(gripB,z)))/v_Lg   # compressive strain > 0
+compute         fT gripT reduce sum fz
+compute         fB gripB reduce sum fz
+variable        force  equal 0.5*(c_fT-c_fB)                              # compressive force > 0
+variable        stress equal v_force/v_A0                                  # compressive stress > 0
+variable        latstr equal v_rxy/v_rxy0-1.0                             # lateral strain (radial)
+variable        poisson equal -v_latstr/(-v_strainc+1.0e-12)             # nu = -eps_lat/eps_z
+variable        twist  equal (atan2(y[${iref}]-${yc},x[${iref}]-${xc})-v_theta0)*180.0/PI
+compute         nb all nbond/atom
+compute         nbtot all reduce sum c_nb
+variable        bonds  equal c_nbtot/2
+compute         ke mobile ke
+
+fix             ss all ave/time 10 10 ${nout} v_strainc v_stress v_force v_latstr v_poisson v_bonds v_twist &
+                file stress_strain.txt title2 "# step strain stress force lateral_strain poisson bonds twist_deg"
+thermo_style    custom step v_strainc v_stress v_twist v_latstr v_bonds c_ke
+thermo          ${ndump}
+
+# per-bead stress (pair + bond), averaged over the last 10 % of each dump interval;
+# von Mises (svm) and axial (szz, < 0 = compression) in units of E
+compute         sa all stress/atom NULL pair bond
+variable        nev   equal ${ndump}/100
+fix             sav all ave/atom ${nev} 10 ${ndump} c_sa[1] c_sa[2] c_sa[3] c_sa[4] c_sa[5] c_sa[6]
+variable        svm   atom sqrt(0.5*((f_sav[1]-f_sav[2])^2+(f_sav[2]-f_sav[3])^2+(f_sav[3]-f_sav[1])^2)+3*(f_sav[4]^2+f_sav[5]^2+f_sav[6]^2))/v_vbead
+variable        szz   atom f_sav[3]/v_vbead
+dump            d1 all custom ${ndump} lattice.dump id mol type x y z c_nb v_svm v_szz
+dump_modify     d1 sort id
+compute         bt all property/local batom1 batom2 btype
+dump            d2 all local ${ndump} lattice_bonds.dump index c_bt[1] c_bt[2] c_bt[3]
+
+run             ${nsteps}
+print           "Final: strain $(v_strainc:%.4f), stress $(v_stress:%.5g), twist $(v_twist:%.3f) deg, lateral strain $(v_latstr:%.4f), bonds $(v_bonds)"
