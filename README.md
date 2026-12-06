@@ -441,7 +441,7 @@ In the three example runs (`compression_results.png`):
 
 The left- and right-handed lattices give exactly mirrored twist and identical stress and damage, so the twist comes from the chirality. With α = 0 the arms point straight at the rings and stretch instead of bending. That gives a stiffer, stretch-dominated lattice with about 3× the peak stress, but it is more brittle and breaks earlier. Keep this in mind when comparing: the achiral version is not just "the same lattice without twist".
 
-![Achiral control at 0, 25 and 50 % strain](frames_A.png)
+
 
 ### Size Effect
 
