@@ -69,7 +69,7 @@ The lattice is far more compliant than its struts, so the loading is not fully q
 
 ## Chiral Lattice
 
-![Chiral lattice, compression curves](compression_results.png)
+
 
 The parent cell is a cube of edge L.
 
